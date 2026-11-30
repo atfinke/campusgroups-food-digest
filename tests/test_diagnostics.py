@@ -16,7 +16,7 @@ class DiagnosticTests(unittest.TestCase):
     def test_render_timeout_exhaustion_fails(self):
         with patch.object(digest, "fetch_rendered_event_detail_once", side_effect=digest.PlaywrightTimeoutError("timeout")) as fetch, \
              patch.object(digest.time, "sleep"):
-            with self.assertRaises(digest.PlaywrightTimeoutError):
+            with self.assertRaises(digest.EventRenderTimeout):
                 digest.fetch_rendered_event_detail("https://example.invalid", Mock())
             self.assertEqual(fetch.call_count, 2)
 
@@ -101,3 +101,4 @@ class DiagnosticTests(unittest.TestCase):
         config = digest.RuntimeConfig(netid="test", password="test", browser_storage_state={"cookies": [{"value": "secret"}]})
         self.assertNotIn("browser_storage_state", config.model_dump())
         self.assertNotIn("secret", repr(config))
+
