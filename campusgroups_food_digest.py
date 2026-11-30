@@ -688,6 +688,10 @@ class ExternalEventRedirect(RuntimeError):
     pass
 
 
+class EventRenderTimeout(RuntimeError):
+    """One event exhausted rendering retries, not a verified no-food result."""
+
+
 def require_campusgroups_url(url: str) -> None:
     parsed = urlparse(url)
     if parsed.scheme != "https" or parsed.hostname != AUTHENTICATED_HOST or parsed.port not in (None, 443):
@@ -1127,10 +1131,10 @@ def fetch_rendered_event_detail(event_url: str, config: RuntimeConfig) -> EventD
             return fetch_rendered_event_detail_once(event_url, config)
         except PlaywrightTimeoutError:
             LOGGER.warning("Rendered event timed out", extra={
-                "event_url": event_url, "attempt": attempt, "retrying": attempt < 2,
+                "attempt": attempt, "retrying": attempt < 2,
             })
             if attempt == 2:
-                raise
+                raise EventRenderTimeout("Event rendering timed out after two attempts") from None
             time.sleep(2)
     raise RuntimeError("Rendered event retry limit exhausted")
 
@@ -1142,6 +1146,8 @@ def fetch_rendered_event_detail_once(event_url: str, config: RuntimeConfig) -> E
     with RENDER_SLOTS, sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=True)
         external_navigation = []
+        page = None
+        render_stage = "browser_context"
         try:
             context = browser.new_context(
                 storage_state=config.browser_storage_state,
@@ -1159,8 +1165,11 @@ def fetch_rendered_event_detail_once(event_url: str, config: RuntimeConfig) -> E
                         return
                 route.continue_()
             page.route("**/*", block_external_navigation)
+            render_stage = "navigation"
             page.goto(event_url, wait_until="domcontentloaded", timeout=30_000)
+            render_stage = "title"
             page.locator("h1").wait_for(timeout=30_000)
+            render_stage = "date"
             page.wait_for_function(
                 """() => [...document.querySelectorAll('span')].some(
                     e => e.textContent.trim() === 'date_range')""",
@@ -1186,9 +1195,20 @@ def fetch_rendered_event_detail_once(event_url: str, config: RuntimeConfig) -> E
                 "has_title": bool(fields.get("title")),
             })
             return parse_rendered_event_fields(fields)
-        except PlaywrightError:
+        except PlaywrightError as exc:
             if external_navigation:
                 raise ExternalEventRedirect("External event navigation blocked") from None
+            if isinstance(exc, PlaywrightTimeoutError):
+                final = urlparse(page.url if page is not None else "")
+                login_page = final.path.casefold().startswith("/webapp/auth/login")
+                # Do not log page bodies, URLs/query strings, cookies or storage.
+                LOGGER.warning("Rendered event timeout diagnostics", extra={
+                    "render_stage": render_stage,
+                    "response_host": final.hostname,
+                    "login_page": login_page,
+                })
+                if login_page:
+                    raise SessionValidationError("Event rendering redirected to login; delivery stopped") from None
             raise
         finally:
             browser.close()
@@ -1320,10 +1340,13 @@ def collect_food_events(
     unverified_events: list[PublicEvent] = []
     def collect_event(event):
         try:
-            return build_food_event(event, config, target_date), None
+            return build_food_event(event, config, target_date), None, False
         except ExternalEventRedirect:
             LOGGER.warning("External event left unverified; coverage incomplete", extra={"event_id": event.event_id})
-            return None, event
+            return None, event, False
+        except EventRenderTimeout:
+            LOGGER.warning("Timed-out event left unverified; coverage incomplete", extra={"event_id": event.event_id})
+            return None, event, True
 
     if not matching_events:
         food_events: list[FoodEvent] = []
@@ -1340,8 +1363,14 @@ def collect_food_events(
         )
         with ThreadPoolExecutor(max_workers=worker_count) as executor:
             outcomes = list(executor.map(collect_event, matching_events))
-            food_events = [food for food, _ in outcomes if food is not None]
-            unverified_events = [event for _, event in outcomes if event is not None]
+            food_events = [food for food, _, _ in outcomes if food is not None]
+            unverified_events = [event for _, event, _ in outcomes if event is not None]
+        if any(timed_out for _, _, timed_out in outcomes):
+            # A mid-run expired session must never be disguised as partial coverage.
+            if not validate_session(config):
+                raise SessionValidationError("Session expired during collection; delivery stopped")
+            if len(unverified_events) == len(matching_events):
+                raise RuntimeError("No event details verified after rendering timeouts; delivery stopped")
 
     digest_result = DigestResult(
         base_url=DEFAULT_BASE_URL,
@@ -1714,7 +1743,7 @@ def coverage_warning(result: DigestResult | None) -> str:
     if result is None or not result.unverified_events:
         return ""
     titles = "; ".join(truncate_title(event.title) for event in result.unverified_events)
-    return (f"Coverage incomplete: {len(result.unverified_events)} external event(s) unverified. "
+    return (f"Coverage incomplete: {len(result.unverified_events)} event(s) unverified (external or unreadable). "
             f"Food availability was not checked for: {titles}")
 
 
@@ -1883,6 +1912,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
 
 
 
