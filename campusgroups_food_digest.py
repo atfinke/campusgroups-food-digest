@@ -66,6 +66,9 @@ WHITE_AUDITORIUM_LABEL = "White Auditorium"
 FLOOR_ORDER = ["2nd Floor", "1st Floor", "Lower Level", WHITE_AUDITORIUM_LABEL]
 DEFAULT_SPOTS_STATUS = "Unlimited"
 DEFAULT_TITLE_MAX_LENGTH = 110
+# Rich event descriptions may contain their own h1 (e.g. "Lunch will be served!").
+# Use the same title scope for readiness and extraction, preserving strictness.
+EVENT_TITLE_SELECTOR = 'h1:not([data-slot="view-more-content"] h1)'
 REVIEW_LABEL = "Review"
 DESCRIPTION_FOOD_LABEL = "Food Mentioned in Description"
 DESCRIPTION_FOOD_MATCHERS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -1168,27 +1171,27 @@ def fetch_rendered_event_detail_once(event_url: str, config: RuntimeConfig) -> E
             render_stage = "navigation"
             page.goto(event_url, wait_until="domcontentloaded", timeout=30_000)
             render_stage = "title"
-            page.locator("h1").wait_for(timeout=30_000)
+            page.locator(EVENT_TITLE_SELECTOR).wait_for(timeout=30_000)
             render_stage = "date"
             page.wait_for_function(
                 """() => [...document.querySelectorAll('span')].some(
                     e => e.textContent.trim() === 'date_range')""",
                 timeout=30_000,
             )
-            fields = page.evaluate("""() => {
+            fields = page.evaluate("""(titleSelector) => {
                 const icon = name => [...document.querySelectorAll('span')]
                     .find(e => e.textContent.trim() === name);
                 const details = [...document.querySelectorAll('h2')]
                     .find(e => e.textContent.trim() === 'Event Details');
                 return {
-                    title: document.querySelector('h1')?.textContent,
+                    title: document.querySelector(titleSelector)?.textContent,
                     date_text: icon('date_range')?.parentElement?.textContent,
                     location: icon('location_on')?.parentElement?.querySelector('p')?.textContent,
                     description: details?.parentElement?.querySelector('[data-slot="view-more-content"]')?.textContent,
                     food_provided: [...document.querySelectorAll('h3')].some(
                         e => e.textContent.replace('lunch_dining', '').trim() === 'Food Provided'),
                 };
-            }""")
+            }""", EVENT_TITLE_SELECTOR)
             final = urlparse(page.url)
             LOGGER.info("Rendered event page", extra={
                 "response_host": final.netloc, "response_path": final.path,
